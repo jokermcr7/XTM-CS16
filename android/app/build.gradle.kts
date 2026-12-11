@@ -52,7 +52,7 @@ extensions.configure<ApplicationExtension> {
         getByName("main") {
             assets.directories.add(File(engineRoot, "3rdparty/extras/xash-extras").path)
             java.directories.add(File(engineRoot, "3rdparty/SDL/android-project/app/src/main/java").path)
-            jniLibs.srcDir(generatedJniLibs)
+            jniLibs.srcDir(generatedJniLibs.get().asFile)
         }
     }
 
