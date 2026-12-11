@@ -29,6 +29,7 @@ fi
 # XTM input bridge (checkout -f above restored the originals; remove the previous copy of the new file)
 rm -f engine/xash3d-fwgs/engine/platform/android/xtm_bridge.c
 git -C engine/xash3d-fwgs apply --verbose "$ROOT/patches/xash3d-xtm-bridge.patch"
+python3 "$ROOT/scripts/patch-upstream.py"
 
 # CS16Client extras + YaPB config and bot navigation graphs, packed the same way upstream does for desktop
 CS=client/cs16-client

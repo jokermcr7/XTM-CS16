@@ -8,6 +8,7 @@ plugins {
 val engineRoot = rootDir.parentFile.resolve("engine/xash3d-fwgs")
 val abis = (providers.gradleProperty("xtm.abis").orNull ?: "arm64-v8a,armeabi-v7a").split(",").toSet()
 val keystore: String? = System.getenv("KEYSTORE_FILE_PATH")
+val generatedJniLibs = layout.buildDirectory.dir("generated/xtmJniLibs")
 
 extensions.configure<ApplicationExtension> {
     namespace = "io.xtm.cs16"
@@ -35,6 +36,7 @@ extensions.configure<ApplicationExtension> {
                 "--ndk-version=\${ndk.moduleNdkVersion}",
                 "--min-sdk-version=\${ndk.minPlatform}",
                 "--ndk-root=${androidComponents.sdkComponents.ndkDirectory.get()}",
+                "--xtm-jni-libs-dir=${generatedJniLibs.get().asFile.path}",
                 "-p:Configuration=\${ndk.variantName}",
                 "-p:Platform=\${ndk.abi}"
             )
@@ -50,6 +52,7 @@ extensions.configure<ApplicationExtension> {
         getByName("main") {
             assets.directories.add(File(engineRoot, "3rdparty/extras/xash-extras").path)
             java.directories.add(File(engineRoot, "3rdparty/SDL/android-project/app/src/main/java").path)
+            jniLibs.srcDir(generatedJniLibs)
         }
     }
 
