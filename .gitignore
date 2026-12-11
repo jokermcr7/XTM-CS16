@@ -1,0 +1,11 @@
+engine/
+client/
+android/.gradle/
+android/build/
+android/*/build/
+android/*/.cxx/
+android/local.properties
+android/app/src/main/assets/
+*.apk
+*.keystore
+*.jks

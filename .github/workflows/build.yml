@@ -1,0 +1,88 @@
+name: Build XTM CS16
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - run: sh scripts/test.sh
+
+  apk:
+    name: APK
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      HAS_KEY: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install SDK, NDK and CMake
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;36.0.0" "cmake;3.22.1" "ndk;29.0.14206865" "ndk;28.2.13676358"
+          sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Fetch engine and client sources
+        run: sh scripts/fetch-upstream.sh
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew app/run-python
+          ./gradlew :app:assembleDebug --stacktrace
+      - name: Check APK contents
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          sh scripts/check-apk.sh "$APK"
+          $ANDROID_HOME/build-tools/36.0.0/aapt2 dump badging "$APK" | tee badging.txt
+          $ANDROID_HOME/build-tools/36.0.0/apksigner verify --verbose "$APK"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }} # keep the APK even when a content check fails
+        with:
+          name: xtm-cs16-debug
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            badging.txt
+          if-no-files-found: warn
+      - name: Build signed release APK
+        if: env.HAS_KEY == 'true'
+        working-directory: android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          KEYSTORE_FILE_PATH="$RUNNER_TEMP/release.keystore" ./gradlew :app:assembleRelease --stacktrace
+          rm -f "$RUNNER_TEMP/release.keystore"
+      - uses: actions/upload-artifact@v4
+        if: env.HAS_KEY == 'true'
+        with:
+          name: xtm-cs16-release
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## XTM CS16 build: ${{ job.status }}"
+            find android/app/build/outputs -name '*.apk' -exec ls -lh {} \; 2>/dev/null || true
+            [ "$HAS_KEY" = true ] || echo "Release APK skipped: signing secrets are not configured."
+          } >> "$GITHUB_STEP_SUMMARY"

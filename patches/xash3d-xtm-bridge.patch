@@ -1,0 +1,297 @@
+diff --git a/engine/client/input/input.c b/engine/client/input/input.c
+index 712a86e..357001c 100644
+--- a/engine/client/input/input.c
++++ b/engine/client/input/input.c
+@@ -590,6 +590,12 @@ static void IN_JoyAppendMove( usercmd_t *cmd, float forwardmove, float sidemove
+ 	}
+ }
+ 
++#if XASH_ANDROID
++// platform/android/xtm_bridge.c
++void XTM_Frame( void );
++void XTM_GetMove( float *forward, float *side, float *pitch, float *yaw );
++#endif
++
+ static void IN_CollectInput( float *forward, float *side, float *pitch, float *yaw, qboolean includeMouse )
+ {
+ 	if( includeMouse )
+@@ -607,6 +613,9 @@ static void IN_CollectInput( float *forward, float *side, float *pitch, float *y
+ 	IN_GyroFinalizeMove( forward, side, pitch, yaw );
+ 	Joy_FinalizeMove( forward, side, pitch, yaw );
+ 	Touch_GetMove( forward, side, pitch, yaw );
++#if XASH_ANDROID
++	XTM_GetMove( forward, side, pitch, yaw );
++#endif
+ 
+ 	if( look_filter.value )
+ 	{
+@@ -702,6 +711,9 @@ Called every frame, even if not generating commands
+ */
+ void Host_InputFrame( void )
+ {
++#if XASH_ANDROID
++	XTM_Frame();
++#endif
+ 	IN_Commands();
+ 
+ 	IN_MouseMove();
+diff --git a/engine/platform/android/xtm_bridge.c b/engine/platform/android/xtm_bridge.c
+new file mode 100644
+index 0000000..610a771
+--- /dev/null
++++ b/engine/platform/android/xtm_bridge.c
+@@ -0,0 +1,254 @@
++/*
++xtm_bridge.c - XTM CS16 Android input bridge
++Copyright (C) 2026 XTM CS16 contributors
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU General Public License as published by
++the Free Software Foundation, either version 3 of the License, or
++(at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++GNU General Public License for more details.
++
++The Android UI thread never touches engine state. It only queues events here;
++XTM_Frame() drains them on the engine thread.
++*/
++#include <jni.h>
++#include <pthread.h>
++#include "common.h"
++#include "input.h"
++#include "client.h"
++
++#define XTM_QUEUE 256
++#define XTM_TEXT  192
++#define XTM_HELD  64
++
++typedef struct
++{
++	int  key;            // engine key code, or 0 for a console command
++	int  down;
++	char text[XTM_TEXT];
++} xtm_event_t;
++
++static struct
++{
++	pthread_mutex_t lock;
++	xtm_event_t     queue[XTM_QUEUE];
++	int             head, count;
++	float           yaw, pitch;      // accumulated degrees
++	float           forward, side;   // analog stick, -1..1
++	float           scope_scale;
++	int             release_all;
++	int             status;          // published for the UI thread
++} xtm = { PTHREAD_MUTEX_INITIALIZER, .scope_scale = 1.0f };
++
++// buttons and keys currently held through the bridge, engine thread only
++static char xtm_held[XTM_HELD][32];
++static byte xtm_keys[256];
++
++static void XTM_Track( const char *cmd )
++{
++	if( cmd[0] != '+' && cmd[0] != '-' )
++		return;
++
++	for( int i = 0; i < XTM_HELD; i++ )
++	{
++		if( !Q_strcmp( xtm_held[i], cmd + 1 ))
++		{
++			if( cmd[0] == '-' ) xtm_held[i][0] = 0;
++			return;
++		}
++	}
++
++	if( cmd[0] != '+' )
++		return;
++
++	for( int i = 0; i < XTM_HELD; i++ )
++	{
++		if( !xtm_held[i][0] )
++		{
++			Q_strncpy( xtm_held[i], cmd + 1, sizeof( xtm_held[i] ));
++			return;
++		}
++	}
++}
++
++static void XTM_ReleaseHeld( void )
++{
++	for( int i = 0; i < XTM_HELD; i++ )
++	{
++		if( xtm_held[i][0] )
++		{
++			Cbuf_AddTextf( "-%s\n", xtm_held[i] );
++			xtm_held[i][0] = 0;
++		}
++	}
++
++	for( int i = 0; i < 256; i++ )
++	{
++		if( xtm_keys[i] )
++		{
++			xtm_keys[i] = 0;
++			Key_Event( i, false );
++		}
++	}
++}
++
++void XTM_Frame( void )
++{
++	for( ;; )
++	{
++		xtm_event_t ev;
++		int release = 0, have = 0;
++
++		pthread_mutex_lock( &xtm.lock );
++		if( xtm.release_all )
++		{
++			release = 1;
++			xtm.release_all = 0;
++		}
++		else if( xtm.count > 0 )
++		{
++			ev = xtm.queue[xtm.head];
++			xtm.head = ( xtm.head + 1 ) % XTM_QUEUE;
++			xtm.count--;
++			have = 1;
++		}
++		pthread_mutex_unlock( &xtm.lock );
++
++		if( release )
++		{
++			XTM_ReleaseHeld();
++			continue;
++		}
++
++		if( !have )
++			break;
++
++		if( ev.key > 0 && ev.key < 256 )
++		{
++			xtm_keys[ev.key] = ev.down != 0;
++			Key_Event( ev.key, ev.down );
++		}
++		else
++		{
++			XTM_Track( ev.text );
++			Cbuf_AddTextf( "%s\n", ev.text );
++		}
++	}
++
++	// bits 0..2 key destination, bits 4..7 connection state
++	int status = ( cls.key_dest & 7 ) | (( cls.state & 15 ) << 4 );
++
++	pthread_mutex_lock( &xtm.lock );
++	xtm.status = status;
++	pthread_mutex_unlock( &xtm.lock );
++}
++
++void XTM_GetMove( float *forward, float *side, float *pitch, float *yaw )
++{
++	float scale = 1.0f;
++
++	pthread_mutex_lock( &xtm.lock );
++	if( cls.key_dest == key_game )
++	{
++		// narrow field of view means a scoped weapon
++		if( cl.local.scr_fov > 1.0f && cl.local.scr_fov < 80.0f )
++			scale = xtm.scope_scale;
++
++		*forward += xtm.forward;
++		*side += xtm.side;
++		*yaw += xtm.yaw * scale;
++		*pitch += xtm.pitch * scale;
++	}
++	xtm.yaw = xtm.pitch = 0.0f;
++	pthread_mutex_unlock( &xtm.lock );
++}
++
++static void XTM_Push( int key, int down, const char *text )
++{
++	pthread_mutex_lock( &xtm.lock );
++	if( xtm.count == XTM_QUEUE )
++	{
++		// never leave a button stuck: drop everything pending and release
++		xtm.count = 0;
++		xtm.release_all = 1;
++	}
++	else
++	{
++		xtm_event_t *ev = &xtm.queue[( xtm.head + xtm.count ) % XTM_QUEUE];
++
++		ev->key = key;
++		ev->down = down;
++		Q_strncpy( ev->text, text ? text : "", sizeof( ev->text ));
++		xtm.count++;
++	}
++	pthread_mutex_unlock( &xtm.lock );
++}
++
++#define XTM_JNI( ret, name ) JNIEXPORT ret JNICALL Java_io_xtm_cs16_game_XtmBridge_##name
++
++XTM_JNI( void, nativeCommand )( JNIEnv *env, jclass cls_, jstring text )
++{
++	if( !text )
++		return;
++
++	const char *str = (*env)->GetStringUTFChars( env, text, NULL );
++
++	if( !str )
++		return;
++
++	if( str[0] && Q_strlen( str ) < XTM_TEXT && !Q_strchr( str, '\n' ) && !Q_strchr( str, '\r' ))
++		XTM_Push( 0, 0, str );
++
++	(*env)->ReleaseStringUTFChars( env, text, str );
++}
++
++XTM_JNI( void, nativeKey )( JNIEnv *env, jclass cls_, jint key, jboolean down )
++{
++	if( key > 0 && key < 256 )
++		XTM_Push( key, down, NULL );
++}
++
++XTM_JNI( void, nativeLook )( JNIEnv *env, jclass cls_, jfloat yaw, jfloat pitch )
++{
++	pthread_mutex_lock( &xtm.lock );
++	xtm.yaw += yaw;
++	xtm.pitch += pitch;
++	pthread_mutex_unlock( &xtm.lock );
++}
++
++XTM_JNI( void, nativeMove )( JNIEnv *env, jclass cls_, jfloat forward, jfloat side )
++{
++	pthread_mutex_lock( &xtm.lock );
++	xtm.forward = bound( -1.0f, forward, 1.0f );
++	xtm.side = bound( -1.0f, side, 1.0f );
++	pthread_mutex_unlock( &xtm.lock );
++}
++
++XTM_JNI( void, nativeSetScopeScale )( JNIEnv *env, jclass cls_, jfloat scale )
++{
++	pthread_mutex_lock( &xtm.lock );
++	xtm.scope_scale = bound( 0.05f, scale, 4.0f );
++	pthread_mutex_unlock( &xtm.lock );
++}
++
++XTM_JNI( void, nativeReleaseAll )( JNIEnv *env, jclass cls_ )
++{
++	pthread_mutex_lock( &xtm.lock );
++	xtm.count = 0;
++	xtm.yaw = xtm.pitch = xtm.forward = xtm.side = 0.0f;
++	xtm.release_all = 1;
++	pthread_mutex_unlock( &xtm.lock );
++}
++
++XTM_JNI( jint, nativeStatus )( JNIEnv *env, jclass cls_ )
++{
++	pthread_mutex_lock( &xtm.lock );
++	int status = xtm.status;
++	pthread_mutex_unlock( &xtm.lock );
++
++	return status;
++}
